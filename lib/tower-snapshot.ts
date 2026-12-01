@@ -85,7 +85,14 @@ export interface TowerSnapshot {
 	version: typeof TOWER_SNAPSHOT_VERSION;
 	sessionId: string;
 	name: string;
-	project: { cwd: string; name: string };
+	project: {
+		cwd: string;
+		name: string;
+		repoRoot?: string;
+		worktreeName?: string;
+		branch?: string;
+		isWorktree?: boolean;
+	};
 	model: string;
 	effort?: string;
 	context: { percent: number | null; window: number };
@@ -163,6 +170,12 @@ export interface TowerSnapshotInput {
 	sessionId: string;
 	sessionName?: string;
 	cwd: string;
+	git?: {
+		repoRoot: string;
+		repoName: string;
+		worktreeName: string;
+		branch?: string;
+	};
 	modelId?: string;
 	effort?: string;
 	context?: { percent?: number | null; contextWindow?: number };
@@ -255,13 +268,22 @@ function fit(s: TowerSnapshot, input: { todos: number; subagents: number; models
 }
 
 export function buildTowerSnapshot(input: TowerSnapshotInput): TowerSnapshot {
-	const project = { cwd: input.cwd, name: clip(baseName(input.cwd), TEXT_MAX.name) };
 	const word = (v: string) => clip(v, TEXT_MAX.word);
+	const project: TowerSnapshot["project"] = input.git
+		? {
+			cwd: input.cwd,
+			name: clip(input.git.repoName, TEXT_MAX.name),
+			repoRoot: input.git.repoRoot,
+			worktreeName: clip(input.git.worktreeName, TEXT_MAX.name),
+			...(input.git.branch ? { branch: word(input.git.branch) } : {}),
+			isWorktree: true,
+		}
+		: { cwd: input.cwd, name: clip(baseName(input.cwd), TEXT_MAX.name) };
 	const chat = (input.chat ?? []).slice(-TOWER_CHAT_TURNS).map((t) => ({ role: t.role, text: clip(t.text, TOWER_CHAT_TEXT_MAX), at: t.at }));
 	const snapshot: TowerSnapshot = {
 		version: TOWER_SNAPSHOT_VERSION,
 		sessionId: input.sessionId,
-		name: clip(input.sessionName?.trim() || project.name, TEXT_MAX.name),
+		name: clip(input.git?.worktreeName || input.sessionName?.trim() || project.name, TEXT_MAX.name),
 		project,
 		model: clip(input.modelId ?? "no-model", TEXT_MAX.model),
 		...(input.effort ? { effort: word(input.effort) } : {}),

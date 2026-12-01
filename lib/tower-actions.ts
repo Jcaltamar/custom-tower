@@ -18,7 +18,7 @@ export type TowerAction =
 	| { type: "cancel-helper"; sessionId: string; helperId: string }
 	| { type: "permission"; sessionId: string; mode: TowerPermissionMode }
 	| { type: "review"; sessionId: string; enabled: boolean }
-	| { type: "new-floor"; project: string; prompt?: string };
+	| { type: "new-floor"; project: string; prompt?: string; worktreePath?: string; worktreeName?: string; branch?: string };
 
 /** Actions the session executes; new-floor is handled by the tower server itself. */
 export type TowerSessionAction = Exclude<TowerAction, { type: "new-floor" }>;
@@ -30,15 +30,45 @@ const exactKeys = (o: Record<string, unknown>, keys: string[]) => Object.keys(o)
 /** Absolute only: POSIX `/...`, a Windows drive `C:\...` / `C:/...`, or a UNC share `\\server\share...`. */
 const ABSOLUTE = /^(?:\/|[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)/;
 
+const WORKTREE_NAME = /^[A-Za-z0-9._-]{1,80}$/;
+const BRANCH_NAME = /^[A-Za-z0-9._\/-]{1,120}$/;
+const NEW_FLOOR_KEYS = new Set(["type", "project", "prompt", "worktreePath", "worktreeName", "branch"]);
+
 export function parseTowerAction(value: unknown): TowerAction | undefined {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
 	const o = value as Record<string, unknown>;
 	if (o.type === "new-floor") {
+		if (!Object.keys(o).every((k) => NEW_FLOOR_KEYS.has(k))) return undefined;
 		const project = o.project;
 		if (typeof project !== "string" || !ABSOLUTE.test(project) || project.length > TOWER_PATH_MAX || /[\0\n\r]/.test(project)) return undefined;
-		if (o.prompt === undefined) return exactKeys(o, ["type", "project"]) ? { type: "new-floor", project } : undefined;
-		const prompt = text(o.prompt, TOWER_MESSAGE_MAX_CHARS);
-		return prompt && exactKeys(o, ["type", "project", "prompt"]) ? { type: "new-floor", project, prompt } : undefined;
+		let prompt: string | undefined;
+		if (o.prompt !== undefined) {
+			prompt = text(o.prompt, TOWER_MESSAGE_MAX_CHARS);
+			if (!prompt) return undefined;
+		}
+		let worktreePath: string | undefined;
+		if (o.worktreePath !== undefined) {
+			if (typeof o.worktreePath !== "string" || !ABSOLUTE.test(o.worktreePath) || o.worktreePath.length > TOWER_PATH_MAX || /[\0-\x1f\x7f]/.test(o.worktreePath)) return undefined;
+			worktreePath = o.worktreePath;
+		}
+		let worktreeName: string | undefined;
+		if (o.worktreeName !== undefined) {
+			if (typeof o.worktreeName !== "string" || !WORKTREE_NAME.test(o.worktreeName) || o.worktreeName === "." || o.worktreeName === "..") return undefined;
+			worktreeName = o.worktreeName;
+		}
+		let branch: string | undefined;
+		if (o.branch !== undefined) {
+			if (typeof o.branch !== "string" || !BRANCH_NAME.test(o.branch) || o.branch.includes("..") || o.branch.startsWith("-")) return undefined;
+			branch = o.branch;
+		}
+		return {
+			type: "new-floor",
+			project,
+			...(prompt !== undefined ? { prompt } : {}),
+			...(worktreePath !== undefined ? { worktreePath } : {}),
+			...(worktreeName !== undefined ? { worktreeName } : {}),
+			...(branch !== undefined ? { branch } : {}),
+		};
 	}
 	if (!okId(o.sessionId)) return undefined;
 	const sessionId = o.sessionId;

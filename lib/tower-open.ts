@@ -5,6 +5,7 @@
 import { randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { towerHubDir } from "./tower-hub.ts";
@@ -15,11 +16,16 @@ import { startTowerServer, type TowerServer } from "./tower-server.ts";
 // lib/ and its generated runtime/ copy both sit one level under the package root.
 const PACKAGE_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 export const TOWER_WEB_DIR = join(PACKAGE_ROOT, "web", "tower", "dist");
-const LAUNCHER = join(PACKAGE_ROOT, "bin", "gentle-shell.mjs");
+
+function resolveLauncher(env: NodeJS.ProcessEnv): string {
+	const prefix = env.GENTLE_SHELL_PREFIX || join(homedir(), ".gentle-shell");
+	const candidate = join(prefix, "current", "node_modules", "gentle-pi", "bin", "gentle-shell.mjs");
+	return existsSync(candidate) ? candidate : "gentle-shell";
+}
 
 export class TowerNotBuiltError extends Error {
 	constructor(webDir: string) {
-		super(`Gentle Tower: the web app is not built (${webDir}). Run: pnpm build:tower`);
+		super(`Gentle Tower: the web app is not built (${webDir}). Run: pnpm setup:web`);
 		this.name = "TowerNotBuiltError";
 	}
 }
@@ -36,14 +42,23 @@ export interface OpenTowerOptions {
 export function openTowerServer(env: NodeJS.ProcessEnv, options: OpenTowerOptions = {}): Promise<TowerServer> {
 	const webDir = options.webDir ?? TOWER_WEB_DIR;
 	if (!existsSync(join(webDir, "index.html"))) return Promise.reject(new TowerNotBuiltError(webDir));
+	const port = options.port ?? (env.GENTLE_TOWER_PORT === "0" ? 0 : Number(env.GENTLE_TOWER_PORT ?? 4747));
+	const launcher = resolveLauncher(env);
 	return startTowerServer({
 		hubDir: towerHubDir(env),
 		webDir,
 		token: randomBytes(24).toString("base64url"),
+		host: "0.0.0.0",
+		port,
 		engramUrl: env.ENGRAM_URL || "http://127.0.0.1:7437",
 		presenceDirs: options.presenceDirs ?? defaultPresenceDirs(),
-		...(options.port === undefined ? {} : { port: options.port }),
-		onNewFloor: (cwd, prompt) => launchInTerminal({ cwd, node: process.execPath, launcher: LAUNCHER, ...(prompt ? { prompt } : {}) }),
+		onNewFloor: (spec) => launchInTerminal({
+			cwd: spec.cwd,
+			node: process.execPath,
+			launcher,
+			...(spec.label ? { label: spec.label } : {}),
+			...(spec.prompt ? { prompt: spec.prompt } : {}),
+		}),
 	});
 }
 

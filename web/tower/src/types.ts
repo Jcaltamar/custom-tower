@@ -22,7 +22,14 @@ export interface TowerSnapshot {
 	version: 1;
 	sessionId: string;
 	name: string;
-	project: { cwd: string; name: string };
+	project: {
+		cwd: string;
+		name: string;
+		repoRoot?: string;
+		worktreeName?: string;
+		branch?: string;
+		isWorktree?: boolean;
+	};
 	model: string;
 	effort?: string;
 	context: { percent: number | null; window: number };
@@ -53,6 +60,8 @@ export interface TowerArtifact { path: string; kind: "doc" | "diagram" | "image"
 export interface Project {
 	id: string;
 	cwd: string;
+	repoRoot?: string;
+	isWorktreeRepo?: boolean;
 	sessions: TowerSnapshot[];
 }
 

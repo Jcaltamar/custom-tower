@@ -5,15 +5,22 @@ export type RoomId = "map" | "workshop" | "lab" | "review" | "engram" | "engine"
 
 export const FLOOR_COLORS = ["#f095c8", "#5ee6e6", "#b4e7c7", "#e0c27a", "#a9c7ee", "#b48cff", "#ffb1dd", "#ff718f"];
 
-/** Sessions grouped by project folder; projects and floors keep a stable order. */
+/** Sessions grouped by repoRoot (for Git worktrees) or project folder; projects and floors keep a stable order. */
 export function groupProjects(sessions: readonly TowerSnapshot[]): Project[] {
-	const byCwd = new Map<string, Project>();
+	const byKey = new Map<string, Project>();
 	for (const s of [...sessions].sort((a, b) => a.sessionId.localeCompare(b.sessionId))) {
-		const p = byCwd.get(s.project.cwd) ?? { id: s.project.name, cwd: s.project.cwd, sessions: [] };
+		const key = s.project.repoRoot || s.project.cwd;
+		const p = byKey.get(key) ?? {
+			id: s.project.name,
+			cwd: key,
+			...(s.project.repoRoot ? { repoRoot: s.project.repoRoot } : {}),
+			isWorktreeRepo: Boolean(s.project.repoRoot),
+			sessions: [],
+		};
 		p.sessions.push(s);
-		byCwd.set(s.project.cwd, p);
+		byKey.set(key, p);
 	}
-	const projects = [...byCwd.values()].sort((a, b) => a.id.localeCompare(b.id) || a.cwd.localeCompare(b.cwd));
+	const projects = [...byKey.values()].sort((a, b) => a.id.localeCompare(b.id) || a.cwd.localeCompare(b.cwd));
 	// Two folders with the same name: keep both, tell them apart.
 	const seen = new Map<string, number>();
 	for (const p of projects) {

@@ -2,7 +2,20 @@
   "name": "custom-tower",
   "private": true,
   "type": "module",
+  "keywords": [
+    "pi-package",
+    "gentle-pi",
+    "gentle-tower",
+    "worktrees"
+  ],
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  },
   "scripts": {
+    "postinstall": "node scripts/ensure-web-built.mjs",
+    "setup:web": "cd web/tower && pnpm install --frozen-lockfile && pnpm build",
     "build:web": "cd web/tower && pnpm build",
     "typecheck:web": "cd web/tower && pnpm typecheck",
     "test": "node --experimental-strip-types --test tests/*.test.ts"

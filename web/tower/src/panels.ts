@@ -272,28 +272,100 @@ export function openLibrary(project: Project): void {
 }
 
 // ---------- a new floor ----------
+interface WorktreeEntry { path: string; name: string; branch?: string; isMain?: boolean; activeCount?: number }
+interface WorktreesResponse { repoRoot?: string; repoName?: string; worktrees: WorktreeEntry[] }
+
 export function openNewFloor(project: Project): void {
-	const el = modal("new-floor", "New floor", `${project.id} · a new Gentle Shell session`, `<form class="newfloor">
-		<label for="nf-prompt">What should this floor work on? <small>optional — you can also tell it later</small></label>
-		<textarea id="nf-prompt" rows="4" placeholder="Fix the login bug and add a test for it"></textarea>
-		<p class="muted">It opens in a new terminal window in <code>${esc(project.cwd)}</code> and shows up here as a floor.</p>
-		<div class="row"><span class="status" role="status"></span><button class="btn primary">Open the floor</button></div></form>`);
-	const form = el.querySelector("form")!, box = el.querySelector("textarea")!, status = el.querySelector(".status")!;
-	box.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) form.requestSubmit(); e.stopPropagation(); });
-	const submit = form.querySelector("button")!;
-	form.addEventListener("submit", async (e) => {
-		e.preventDefault();
-		// One request at a time: every accepted one opens another terminal.
-		if (submit.disabled) return;
-		submit.disabled = true;
-		const prompt = box.value.trim();
-		status.textContent = "Opening…";
-		const ok = await postAction({ type: "new-floor", project: project.cwd, ...(prompt ? { prompt } : {}) });
-		status.textContent = ok ? "Opened. It will appear as a new floor in a moment." : "Could not open a new floor.";
-		if (ok) setTimeout(() => closeModals(), 1500);
-		else submit.disabled = false;
-	});
-	box.focus();
+	const el = modal("new-floor", "New floor", `${project.id} · a new Gentle Shell session`, `<div class="newfloor"><p class="muted">Loading worktrees…</p></div>`);
+	const renderForm = (data?: WorktreesResponse) => {
+		if (!el.isConnected) return;
+		const worktrees = data?.worktrees ?? [];
+		const isGit = Boolean(data?.repoRoot || worktrees.length > 0);
+		const body = el.querySelector(".body")!;
+		if (isGit) {
+			const options = worktrees.map((w) => `<option value="${esc(w.path)}">${esc(w.name)}${w.branch ? ` (${esc(w.branch)})` : ""}${w.activeCount ? ` · ${w.activeCount} abierto(s)` : ""}</option>`).join("");
+			body.innerHTML = `<form class="newfloor">
+				<label for="nf-worktree">Worktree</label>
+				<select id="nf-worktree">${options}<option value="__new__">+ Crear nuevo worktree…</option></select>
+				<div id="nf-new-fields" class="new-wt-fields" hidden>
+					<label for="nf-new-name">Nombre del worktree</label>
+					<input id="nf-new-name" type="text" placeholder="ej. facturacion">
+					<label for="nf-new-branch">Rama <small>opcional</small></label>
+					<input id="nf-new-branch" type="text" placeholder="opcional (usa el nombre si queda vacío)">
+				</div>
+				<label for="nf-prompt">What should this floor work on? <small>optional — you can also tell it later</small></label>
+				<textarea id="nf-prompt" rows="4" placeholder="Fix the login bug and add a test for it"></textarea>
+				<p class="muted">It opens in a new terminal window in <code>${esc(data?.repoRoot || project.cwd)}</code> and shows up here as a floor.</p>
+				<div class="row"><span class="status" role="status"></span><button class="btn primary">Open the floor</button></div></form>`;
+			const form = body.querySelector("form")!;
+			const select = body.querySelector<HTMLSelectElement>("#nf-worktree")!;
+			const newFields = body.querySelector<HTMLElement>("#nf-new-fields")!;
+			const nameInput = body.querySelector<HTMLInputElement>("#nf-new-name")!;
+			const branchInput = body.querySelector<HTMLInputElement>("#nf-new-branch")!;
+			const box = body.querySelector<HTMLTextAreaElement>("#nf-prompt")!;
+			const status = body.querySelector<HTMLElement>(".status")!;
+			const submit = form.querySelector<HTMLButtonElement>("button")!;
+			const syncNewFields = () => {
+				const isNew = select.value === "__new__";
+				newFields.hidden = !isNew;
+				if (isNew) nameInput.focus();
+			};
+			select.addEventListener("change", syncNewFields);
+			syncNewFields();
+			for (const inp of [nameInput, branchInput]) inp.addEventListener("keydown", (e) => e.stopPropagation());
+			box.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) form.requestSubmit(); e.stopPropagation(); });
+			form.addEventListener("submit", async (e) => {
+				e.preventDefault();
+				if (submit.disabled) return;
+				const prompt = box.value.trim();
+				let payload: Record<string, unknown>;
+				if (select.value === "__new__") {
+					const worktreeName = nameInput.value.trim();
+					if (!worktreeName) {
+						status.textContent = "Ingresa un nombre para el worktree.";
+						nameInput.focus();
+						return;
+					}
+					const branch = branchInput.value.trim();
+					payload = { type: "new-floor", project: project.cwd, worktreeName, ...(branch ? { branch } : {}), ...(prompt ? { prompt } : {}) };
+				} else {
+					payload = { type: "new-floor", project: project.cwd, worktreePath: select.value, ...(prompt ? { prompt } : {}) };
+				}
+				submit.disabled = true;
+				status.textContent = "Opening…";
+				const ok = await postAction(payload);
+				status.textContent = ok ? "Opened. It will appear as a new floor in a moment." : "Could not open a new floor.";
+				if (ok) setTimeout(() => closeModals(), 1500);
+				else submit.disabled = false;
+			});
+			select.focus();
+			return;
+		}
+		body.innerHTML = `<form class="newfloor">
+			<label for="nf-prompt">What should this floor work on? <small>optional — you can also tell it later</small></label>
+			<textarea id="nf-prompt" rows="4" placeholder="Fix the login bug and add a test for it"></textarea>
+			<p class="muted">It opens in a new terminal window in <code>${esc(project.cwd)}</code> and shows up here as a floor.</p>
+			<div class="row"><span class="status" role="status"></span><button class="btn primary">Open the floor</button></div></form>`;
+		const form = body.querySelector("form")!, box = body.querySelector("textarea")!, status = body.querySelector(".status")!;
+		box.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) form.requestSubmit(); e.stopPropagation(); });
+		const submit = form.querySelector("button")!;
+		form.addEventListener("submit", async (e) => {
+			e.preventDefault();
+			// One request at a time: every accepted one opens another terminal.
+			if (submit.disabled) return;
+			submit.disabled = true;
+			const prompt = box.value.trim();
+			status.textContent = "Opening…";
+			const ok = await postAction({ type: "new-floor", project: project.cwd, ...(prompt ? { prompt } : {}) });
+			status.textContent = ok ? "Opened. It will appear as a new floor in a moment." : "Could not open a new floor.";
+			if (ok) setTimeout(() => closeModals(), 1500);
+			else submit.disabled = false;
+		});
+		box.focus();
+	};
+	void fetch(`api/worktrees?cwd=${encodeURIComponent(project.cwd)}`)
+		.then((r) => (r.ok ? (r.json() as Promise<WorktreesResponse>) : undefined))
+		.then(renderForm, () => renderForm(undefined));
 }
 
 // ---------- the bar tab ----------

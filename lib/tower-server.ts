@@ -5,17 +5,20 @@
 
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { networkInterfaces } from "node:os";
 import { basename, dirname, extname, resolve, sep } from "node:path";
 import { timingSafeEqual } from "node:crypto";
 import { readLiveTowerSnapshots as readTowerSnapshots } from "./tower-hub.ts";
 import { readPresenceFloors } from "./tower-presence.ts";
 import { createHash } from "node:crypto";
 import { parseTowerAction, TOWER_ACTION_MAX_BYTES, writeTowerAction } from "./tower-actions.ts";
+import { detectGitProject, ensureWorktree, listRepoWorktrees } from "./tower-worktree.ts";
 
 export interface TowerServerOptions {
 	hubDir: string;
 	webDir: string;
 	token: string;
+	host?: string;
 	port?: number;
 	pollMs?: number;
 	/** Local Engram HTTP API for the read-only memory window. */
@@ -24,7 +27,7 @@ export interface TowerServerOptions {
 	presenceDirs?: readonly string[];
 	now?: () => number;
 	/** Opens a new Gentle Shell session (a floor) in a project already in the tower. */
-	onNewFloor?: (cwd: string, prompt?: string) => Promise<void>;
+	onNewFloor?: (spec: { cwd: string; label?: string; prompt?: string }) => Promise<void>;
 }
 
 const ARTIFACT_TYPES: Record<string, string> = { ".md": "text/plain; charset=utf-8", ".markdown": "text/plain; charset=utf-8", ".txt": "text/plain; charset=utf-8", ".mmd": "text/plain; charset=utf-8", ".mermaid": "text/plain; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif" };
@@ -32,9 +35,10 @@ const ARTIFACT_MAX_BYTES = 2 * 1024 * 1024;
 const MEMORY_MAX_BYTES = 512 * 1024;
 
 export interface TowerServer {
-	host: "127.0.0.1";
+	host: string;
 	port: number;
 	url: string;
+	lanUrls: string[];
 	close(): Promise<void>;
 }
 
@@ -106,15 +110,38 @@ export function startTowerServer(options: TowerServerOptions): Promise<TowerServ
 		const chunks: Buffer[] = [];
 		let size = 0, over = false;
 		req.on("data", (c: Buffer) => { size += c.length; if (size > TOWER_ACTION_MAX_BYTES) { over = true; } else chunks.push(c); });
-		req.on("end", () => {
+		req.on("end", async () => {
 			if (over) return deny(res, 413);
 			let action;
 			try { action = parseTowerAction(JSON.parse(Buffer.concat(chunks).toString("utf8"))); } catch { action = undefined; }
 			if (!action) return deny(res, 400);
 			if (action.type === "new-floor") {
-				// Never an arbitrary folder: only a project that already has a floor.
-				if (!options.onNewFloor || !allSessions().some((s) => s.project.cwd === action.project)) return deny(res, 403);
-				options.onNewFloor(action.project, action.prompt).then(
+				const sessions = allSessions();
+				// Never an arbitrary folder: only a project that already has a floor (by cwd or repoRoot).
+				const allowed = sessions.some((s) => s.project.cwd === action.project || s.project.repoRoot === action.project);
+				if (!options.onNewFloor || !allowed) return deny(res, 403);
+				let targetPath = action.project;
+				let targetName: string | undefined;
+				if (action.worktreePath !== undefined || action.worktreeName !== undefined) {
+					const git = await detectGitProject(action.project);
+					if (!git) return deny(res, 400);
+					try {
+						const ensured = await ensureWorktree(git.repoRoot, {
+							worktreePath: action.worktreePath,
+							worktreeName: action.worktreeName,
+							branch: action.branch,
+						});
+						targetPath = ensured.path;
+						targetName = ensured.name;
+					} catch {
+						return deny(res, 400);
+					}
+				}
+				options.onNewFloor({
+					cwd: targetPath,
+					...(targetName ? { label: targetName } : {}),
+					...(action.prompt ? { prompt: action.prompt } : {}),
+				}).then(
 					() => { res.writeHead(202, { "Content-Type": "application/json", ...SECURITY_HEADERS }); res.end("{}"); },
 					() => deny(res, 500));
 				return;
@@ -127,6 +154,29 @@ export function startTowerServer(options: TowerServerOptions): Promise<TowerServ
 				res.end(JSON.stringify({ id }));
 			} catch { deny(res, 500); }
 		});
+	};
+
+	const serveWorktrees = async (res: ServerResponse, cwd: string | null) => {
+		if (!cwd) return deny(res, 400);
+		const sessions = allSessions();
+		const allowed = sessions.some((s) => s.project.cwd === cwd || s.project.repoRoot === cwd);
+		if (!allowed) return deny(res, 403);
+		try {
+			const git = await detectGitProject(cwd);
+			if (!git) {
+				res.writeHead(200, { "Content-Type": "application/json", ...SECURITY_HEADERS });
+				return res.end(JSON.stringify({ repoRoot: undefined, repoName: basename(cwd), worktrees: [] }));
+			}
+			const list = await listRepoWorktrees(git.repoRoot);
+			const worktrees = list.map((w) => ({
+				...w,
+				activeCount: sessions.filter((s) => s.project.cwd === w.path).length,
+			}));
+			res.writeHead(200, { "Content-Type": "application/json", ...SECURITY_HEADERS });
+			res.end(JSON.stringify({ repoRoot: git.repoRoot, repoName: git.repoName, worktrees }));
+		} catch {
+			deny(res, 500);
+		}
 	};
 
 	// Only a file the session itself wrote (it is in its own list), reached
@@ -166,7 +216,14 @@ export function startTowerServer(options: TowerServerOptions): Promise<TowerServ
 	const handler = (req: IncomingMessage, res: ServerResponse) => {
 		if (req.method !== "GET" && req.method !== "POST") return deny(res, 405);
 		const origin = req.headers.origin;
-		if (origin && origin !== `http://127.0.0.1:${port}`) return deny(res);
+		if (origin) {
+			let parsedOrigin: URL;
+			try { parsedOrigin = new URL(origin); } catch { return deny(res); }
+			const expectedHost = req.headers.host || `127.0.0.1:${port}`;
+			if ((parsedOrigin.protocol !== "http:" && parsedOrigin.protocol !== "https:") || parsedOrigin.host !== expectedHost) {
+				return deny(res);
+			}
+		}
 		// A browser always sends Origin on POST; a missing one is not our page.
 		if (req.method === "POST" && !origin) return deny(res);
 		// The token is the first path segment, so every relative request the app
@@ -184,6 +241,7 @@ export function startTowerServer(options: TowerServerOptions): Promise<TowerServ
 		}
 		if (req.method !== "GET") return deny(res, 405);
 		const query = new URLSearchParams((req.url ?? "").split("?")[1] ?? "");
+		if (rest === "/api/worktrees") return void serveWorktrees(res, query.get("cwd"));
 		if (rest === "/api/artifact") return serveArtifact(res, query.get("session"), query.get("path"));
 		if (rest === "/api/memory/search" || rest === "/api/memory/review") return void proxyMemory(res, rest.slice("/api/memory/".length), query);
 		if (rest === "/api/sessions") {
@@ -210,16 +268,29 @@ export function startTowerServer(options: TowerServerOptions): Promise<TowerServ
 	}, options.pollMs ?? 700);
 	poll.unref();
 
+	const bindHost = options.host ?? "127.0.0.1";
 	return new Promise((resolveStart, reject) => {
 		server.once("error", reject);
-		server.listen(options.port ?? 0, "127.0.0.1", () => {
+		server.listen(options.port ?? 0, bindHost, () => {
 			const addr = server.address();
 			port = typeof addr === "object" && addr ? addr.port : 0;
 			lastBody = sessionsBody();
+			const localHost = bindHost === "0.0.0.0" ? "127.0.0.1" : bindHost;
+			const lanUrls: string[] = [];
+			if (bindHost === "0.0.0.0") {
+				for (const entries of Object.values(networkInterfaces())) {
+					for (const info of entries ?? []) {
+						if (info.family === "IPv4" && !info.internal) {
+							lanUrls.push(`http://${info.address}:${port}/${options.token}/`);
+						}
+					}
+				}
+			}
 			resolveStart({
-				host: "127.0.0.1",
+				host: bindHost,
 				port,
-				url: `http://127.0.0.1:${port}/${options.token}/`,
+				url: `http://${localHost}:${port}/${options.token}/`,
+				lanUrls,
 				close: () => new Promise<void>((done) => {
 					clearInterval(poll);
 					for (const c of clients) c.end();

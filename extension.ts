@@ -4,19 +4,45 @@
 // the desktop agents adapter; it owns no state of its own beyond the file.
 
 import { execFile } from "node:child_process";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { TowerServer } from "../lib/tower-server.ts";
-import { openInBrowser, openTowerServer, TOWER_WEB_DIR, TowerNotBuiltError } from "../lib/tower-open.ts";
-import { discoverDesktopAgentsService } from "../lib/desktop-agents-service.ts";
-import { oddPhaseRegistry } from "../lib/odd-phase.ts";
-import { collectSessionStats } from "../lib/shell-stats.ts";
-import { replayTodo, TODO_PROGRESS_EVENT } from "../lib/shell-todo.ts";
-import { removeTowerSnapshot, towerHubDir, writeTowerSnapshot } from "../lib/tower-hub.ts";
-import { consumeTowerActions, type TowerSessionAction } from "../lib/tower-actions.ts";
-import { discoverYoloUiAdapter } from "../lib/yolo-session-policy.ts";
-import { artifactsFromBranch, buildTowerSnapshot, chatFromBranch, latestAssistantText, type TowerAgentInput, type TowerTodo } from "../lib/tower-snapshot.ts";
+import type { TowerServer } from "./lib/tower-server.ts";
+import { openInBrowser, openTowerServer, TOWER_WEB_DIR, TowerNotBuiltError } from "./lib/tower-open.ts";
+import { collectSessionStats } from "./lib/shell-stats.ts";
+import { replayTodo, TODO_PROGRESS_EVENT } from "./lib/shell-todo.ts";
+import { removeTowerSnapshot, towerHubDir, writeTowerSnapshot } from "./lib/tower-hub.ts";
+import { consumeTowerActions, type TowerSessionAction } from "./lib/tower-actions.ts";
+import { artifactsFromBranch, buildTowerSnapshot, chatFromBranch, latestAssistantText, type TowerAgentInput, type TowerTodo } from "./lib/tower-snapshot.ts";
+import { detectGitProject, type GitProjectInfo } from "./lib/tower-worktree.ts";
 
-type AgentsService = Awaited<ReturnType<typeof discoverDesktopAgentsService>>;
+interface OddPhaseRegistry {
+	get(sessionId: string): string | undefined;
+}
+
+interface AgentsService {
+	read(): { agents: Array<{ id: string; agent: string; status?: string } & Record<string, unknown>> };
+	observe(cb: () => void): () => void;
+	cancel(id: string): unknown;
+	dispose(): void;
+}
+
+interface YoloAdapter {
+	readSnapshot?(): Promise<{ mode?: string } | undefined>;
+	setMode?(mode: never): unknown;
+	dispose(): void;
+}
+
+async function loadGentlePiLib<T>(env: NodeJS.ProcessEnv, file: string): Promise<T | undefined> {
+	try {
+		const base = env.GENTLE_SHELL_PREFIX || join(homedir(), ".gentle-shell");
+		const url = pathToFileURL(join(base, "current", "node_modules", "gentle-pi", "lib", file)).href;
+		return (await import(url)) as T;
+	} catch {
+		return undefined;
+	}
+}
 
 export interface TowerPublisherOptions {
 	env?: NodeJS.ProcessEnv;
@@ -59,7 +85,7 @@ export interface TowerHandle {
 
 export function createTowerPublisher(pi: ExtensionAPI, options: TowerPublisherOptions = {}): TowerHandle | undefined {
 	const env = options.env ?? process.env;
-	if (env.GENTLE_PI_AGENTS_CHILD === "1" || env.GENTLE_TOWER === "off") return undefined;
+	if (env.GENTLE_PI_AGENTS_CHILD === "1" || env.CUSTOM_TOWER === "off") return undefined;
 	const dir = towerHubDir(env);
 	const webDir = options.webDir ?? TOWER_WEB_DIR;
 	const openUrl = options.openUrl ?? openInBrowser;
@@ -69,9 +95,11 @@ export function createTowerPublisher(pi: ExtensionAPI, options: TowerPublisherOp
 	let ctx: ExtensionContext | undefined;
 	let sessionId: string | undefined;
 	let timer: ReturnType<typeof setTimeout> | undefined;
-	let agents: AgentsService;
+	let agents: AgentsService | undefined;
 	let stopObserving: (() => void) | undefined;
-	let yolo: Awaited<ReturnType<typeof discoverYoloUiAdapter>>;
+	let yolo: YoloAdapter | undefined;
+	let oddPhaseRegistry: OddPhaseRegistry | undefined;
+	let git: GitProjectInfo | undefined;
 	let permission: string | undefined;
 	let review: "on" | "off" | undefined;
 	let waiting = false;
@@ -98,13 +126,14 @@ export function createTowerPublisher(pi: ExtensionAPI, options: TowerPublisherOp
 				sessionId,
 				sessionName: ctx.sessionManager.getSessionName(),
 				cwd: ctx.sessionManager.getCwd(),
+				...(git ? { git } : {}),
 				modelId: ctx.model?.id,
 				effort: ctx.model?.reasoning ? pi.getThinkingLevel() : undefined,
 				context: usage ? { percent: usage.percent, contextWindow: usage.contextWindow } : undefined,
 				stats,
 				todos: replayTodo(branch).tasks as TowerTodo[],
 				agents: listed,
-				phase: oddPhaseRegistry.get(sessionId),
+				phase: oddPhaseRegistry?.get(sessionId),
 				permission,
 				review,
 				waiting,
@@ -244,6 +273,18 @@ export function createTowerPublisher(pi: ExtensionAPI, options: TowerPublisherOp
 		agents = undefined;
 	};
 
+	const refreshGit = async (cwd: string) => {
+		const next = await detectGitProject(cwd);
+		if (
+			next?.repoRoot !== git?.repoRoot ||
+			next?.worktreePath !== git?.worktreePath ||
+			next?.branch !== git?.branch
+		) {
+			git = next;
+			schedule();
+		}
+	};
+
 	pi.on("session_start", async (_event, c) => {
 		stop();
 		ctx = c;
@@ -252,7 +293,19 @@ export function createTowerPublisher(pi: ExtensionAPI, options: TowerPublisherOp
 		inbox = setInterval(() => void drainInbox(), options.inboxMs ?? 600);
 		inbox.unref?.();
 		void refreshReview(c.sessionManager.getCwd());
-		const [found, adapter] = await Promise.all([discoverDesktopAgentsService(pi, c), discoverYoloUiAdapter(pi, c)]);
+		const [oddMod, agentsMod, yoloMod, detectedGit] = await Promise.all([
+			loadGentlePiLib<{ oddPhaseRegistry?: OddPhaseRegistry }>(env, "odd-phase.ts"),
+			loadGentlePiLib<{ discoverDesktopAgentsService?: (pi: ExtensionAPI, c: ExtensionContext) => Promise<AgentsService | undefined> }>(env, "desktop-agents-service.ts"),
+			loadGentlePiLib<{ discoverYoloUiAdapter?: (pi: ExtensionAPI, c: ExtensionContext) => Promise<YoloAdapter | undefined> }>(env, "yolo-session-policy.ts"),
+			detectGitProject(c.sessionManager.getCwd()),
+		]);
+		if (ctx !== c) return;
+		oddPhaseRegistry = oddMod?.oddPhaseRegistry;
+		git = detectedGit;
+		const [found, adapter] = await Promise.all([
+			agentsMod?.discoverDesktopAgentsService?.(pi, c).catch(() => undefined),
+			yoloMod?.discoverYoloUiAdapter?.(pi, c).catch(() => undefined),
+		]);
 		if (ctx !== c) { found?.dispose(); adapter?.dispose(); return; }
 		agents = found;
 		yolo = adapter;
@@ -265,7 +318,7 @@ export function createTowerPublisher(pi: ExtensionAPI, options: TowerPublisherOp
 	}
 	pi.events.on(TODO_PROGRESS_EVENT, () => schedule());
 	for (const name of QUESTION_EVENTS) pi.events.on(name, (data) => { waiting = (data as { active?: boolean })?.active === true; schedule(); });
-	pi.on("turn_end", () => { void refreshPermission(); });
+	pi.on("turn_end", (_event, c) => { void refreshPermission(); void refreshGit(c.sessionManager.getCwd()); });
 	pi.on("session_shutdown", () => {
 		const id = sessionId;
 		stop();
@@ -285,7 +338,8 @@ export function createTowerPublisher(pi: ExtensionAPI, options: TowerPublisherOp
 			server ??= openTowerServer(env, { webDir });
 			try {
 				const s = await server;
-				c.ui.notify(`Gentle Tower: ${s.url}`, "info");
+				const urls = [s.url, ...s.lanUrls];
+				c.ui.notify(`Gentle Tower: ${urls.join(" | ")}`, "info");
 				openUrl(s.url);
 			} catch (error) {
 				server = undefined;

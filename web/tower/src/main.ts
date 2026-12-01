@@ -32,7 +32,9 @@ function renderProjects() {
 	const el = $("projects");
 	el.innerHTML = projects.map((p, k) => {
 		const need = p.sessions.filter((s) => floorState(s) === "need").length;
-		return `<button data-cwd="${esc(p.cwd)}" aria-pressed="${p === project()}" title="${esc(p.cwd)} (Alt+${k + 1})"><i style="background:${FLOOR_COLORS[k % FLOOR_COLORS.length]}"></i>${esc(p.id)}<span class="cnt">${p.sessions.length}</span>${need ? '<span class="nd">?</span>' : ""}</button>`;
+		const kbd = k < 9 ? `<kbd>${k + 1}</kbd>` : "";
+		const hint = k < 9 ? `1-9 / [ ] / Alt+${k + 1}` : "[ ]";
+		return `<button data-cwd="${esc(p.cwd)}" aria-pressed="${p === project()}" title="${esc(p.cwd)} (${hint})"><i style="background:${FLOOR_COLORS[k % FLOOR_COLORS.length]}"></i>${esc(p.id)}${kbd}<span class="cnt">${p.sessions.length}</span>${need ? '<span class="nd">?</span>' : ""}</button>`;
 	}).join("");
 	el.querySelectorAll("button").forEach((b) => b.addEventListener("click", () => { current = b.dataset.cwd!; selected = undefined; todoSession = undefined; render(); }));
 }
@@ -43,10 +45,15 @@ function renderFloors(p: Project) {
 	el.innerHTML = p.sessions.map((s, i) => {
 		const st = floorState(s), col = FLOOR_COLORS[i % FLOOR_COLORS.length], prog = todoProgress(s.todos);
 		const crew = s.subagents.map((a) => a.name).join(", ") || "no helpers";
+		const subParts = [
+			...(s.project.branch ? [esc(s.project.branch)] : []),
+			...(s.basic ? [] : [money(s.cost.total)]),
+			esc(crew),
+		];
 		const segs = s.todos.filter((t) => t.status !== "dropped").map((t) => `<i class="${t.status}" style="background:${TODO_COLOR[t.status]}"></i>`).join("");
 		const now = prog.now ? `${prog.now.status === "blocked" ? '<b class="warn">blocked:</b>' : "now:"} <b>${esc(prog.now.title)}</b>` : prog.total ? "<b>all done</b>" : "no task list yet";
 		return `<div class="floor" style="top:${(floorTop(L, i) + 50) * scale}px;--c:${col}">
-			<button class="fl px" data-i="${i}" aria-pressed="${selected?.floor === i}"><span class="fkey" style="background:${col}">${i + 1}</span><span class="nm">${esc(s.name)}</span><span class="st ${st}">${GLYPH[st]}</span><span class="sub">${s.basic ? "" : `${money(s.cost.total)} · `}${esc(crew)}</span></button>
+			<button class="fl px" data-i="${i}" aria-pressed="${selected?.floor === i}"><span class="fkey" style="background:${col}">${i + 1}</span><span class="nm">${esc(s.name)}</span><span class="st ${st}">${GLYPH[st]}</span><span class="sub">${subParts.join(" · ")}</span></button>
 			${s.basic
 				? `<div class="prog px" style="opacity:.6;cursor:default"><span class="now">Details need the tower in this session</span></div>`
 				: `<button class="prog px" data-i="${i}" aria-expanded="${todoSession === s.sessionId}" aria-label="Tasks of floor ${i + 1}: ${prog.done} of ${prog.total} done"><span class="segs">${segs}</span><span class="now">${prog.done}/${prog.total} · ${now}</span></button>`}
@@ -204,7 +211,19 @@ addEventListener("keydown", (e) => {
 	if (e.key === "Escape") { if (closeModals()) return; if (!$("intercom").hidden) { closeIntercom(); return; } if (todoSession !== undefined) { todoSession = undefined; render(); } else select(undefined); }
 	if ((e.key === "t" || e.key === "T") && !e.metaKey && !e.ctrlKey) { e.preventDefault(); openIntercom(selected?.session.sessionId ?? project()?.sessions[0]?.sessionId); }
 	if ((e.key === "n" || e.key === "N") && !e.metaKey && !e.ctrlKey) { const p = project(); if (p) { e.preventDefault(); openNewFloor(p); } }
-	if (e.altKey && /^[1-9]$/.test(e.key) && projects[+e.key - 1]) { current = projects[+e.key - 1].cwd; selected = undefined; render(); }
+	if ((e.altKey || (!e.metaKey && !e.ctrlKey)) && /^[1-9]$/.test(e.key) && projects[+e.key - 1]) { e.preventDefault(); current = projects[+e.key - 1].cwd; selected = undefined; todoSession = undefined; render(); return; }
+	if (!e.metaKey && !e.ctrlKey && !e.altKey && (e.key === "[" || e.key === "ArrowLeft") && projects.length) {
+		e.preventDefault();
+		const idx = Math.max(0, projects.indexOf(project()!));
+		current = projects[(idx - 1 + projects.length) % projects.length].cwd;
+		selected = undefined; todoSession = undefined; render(); return;
+	}
+	if (!e.metaKey && !e.ctrlKey && !e.altKey && (e.key === "]" || e.key === "ArrowRight") && projects.length) {
+		e.preventDefault();
+		const idx = Math.max(0, projects.indexOf(project()!));
+		current = projects[(idx + 1) % projects.length].cwd;
+		selected = undefined; todoSession = undefined; render(); return;
+	}
 	const p = project();
 	if ((e.metaKey || e.ctrlKey) && /^[1-9]$/.test(e.key) && p?.sessions[+e.key - 1]) { e.preventDefault(); select({ kind: "orchestrator", floor: +e.key - 1, session: p.sessions[+e.key - 1] }); }
 });

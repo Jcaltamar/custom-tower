@@ -3,10 +3,10 @@
 // value quoted for the shell that reads it (sh on macOS/Linux, cmd on
 // Windows); the first message is one argument and never reaches a command line.
 
-import { spawn } from "node:child_process";
+import { execFile as nodeExecFile, spawn } from "node:child_process";
 import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 /** POSIX single-quote: safe for any byte except NUL. */
 export function shellQuote(value: string): string {
@@ -14,13 +14,14 @@ export function shellQuote(value: string): string {
 	return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
-export interface LaunchSpec { cwd: string; node: string; launcher: string; prompt?: string }
+export interface LaunchSpec { cwd: string; node: string; launcher: string; label?: string; prompt?: string }
 
 export function buildLaunchScript(spec: LaunchSpec): string {
 	// `--` for gentle-shell, then `--` for pi: a message starting with "-" is never an option.
 	const args = [spec.node, spec.launcher, ...(spec.prompt ? ["--", "--", spec.prompt] : [])].map(shellQuote).join(" ");
 	// The script removes itself first: it runs once and leaves no copy of the message behind.
-	return `#!/bin/sh\nrm -f "$0"\ncd ${shellQuote(spec.cwd)} && exec ${args}\n`;
+	// GENTLE_TOWER=off keeps the upstream built-in tower disabled in the spawned floor.
+	return `#!/bin/sh\nrm -f "$0"\nexport GENTLE_TOWER=off\ncd ${shellQuote(spec.cwd)} && exec ${args}\n`;
 }
 
 /** cmd reads at most 8191 characters per line. */
@@ -61,7 +62,22 @@ export function buildWindowsLaunchScript(spec: LaunchSpec): string {
 	return ["@echo off", "setlocal DisableDelayedExpansion", "chcp 65001 >nul", run, `(goto) 2>nul & del "%~f0"`, ""].join("\r\n");
 }
 
-export interface LaunchDeps { tmpRoot?: string; platform?: NodeJS.Platform; spawn?: typeof spawn }
+export interface LaunchDeps {
+	tmpRoot?: string;
+	platform?: NodeJS.Platform;
+	spawn?: typeof spawn;
+	env?: NodeJS.ProcessEnv;
+	execFile?: (cmd: string, args: string[]) => Promise<{ stdout: string; stderr: string }>;
+}
+
+function defaultExecFile(cmd: string, args: string[]): Promise<{ stdout: string; stderr: string }> {
+	return new Promise((resolve, reject) => {
+		nodeExecFile(cmd, args, { timeout: 15_000, maxBuffer: 256 * 1024 }, (err, stdout, stderr) => {
+			if (err) reject(err);
+			else resolve({ stdout: String(stdout), stderr: String(stderr) });
+		});
+	});
+}
 
 /**
  * Opens the script in a new terminal window: macOS Terminal, the Linux default terminal
@@ -98,6 +114,21 @@ export async function launchInTerminal(spec: LaunchSpec, deps: LaunchDeps = {}):
 	chmodSync(dir, 0o700);
 	const script = join(dir, "new-floor.command");
 	writeFileSync(script, buildLaunchScript(spec), { mode: 0o700, flag: "wx" });
+	const env = deps.env ?? process.env;
+	if (env.HERDR_ENV === "1" || Boolean(env.HERDR_SOCKET_PATH)) {
+		const runExec = deps.execFile ?? defaultExecFile;
+		try {
+			const label = spec.label || basename(spec.cwd);
+			const created = await runExec("herdr", ["workspace", "create", "--cwd", spec.cwd, "--label", label, "--no-focus"]);
+			const parsed = JSON.parse(created.stdout) as { result?: { root_pane?: string }; root_pane?: string };
+			const rootPane = parsed?.result?.root_pane ?? parsed?.root_pane;
+			if (typeof rootPane !== "string" || !rootPane) throw new Error("Gentle Tower: herdr did not return root_pane");
+			await runExec("herdr", ["pane", "run", rootPane, script]);
+			return;
+		} catch {
+			// Fall back to the OS terminal below if herdr is unavailable or fails.
+		}
+	}
 	const mac = platform === "darwin";
 	const [cmd, args] = mac ? ["open", ["-a", "Terminal", script]] : ["x-terminal-emulator", ["-e", script]];
 	await new Promise<void>((resolve, reject) => {

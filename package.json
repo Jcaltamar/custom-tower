@@ -1,0 +1,10 @@
+{
+  "name": "custom-tower",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:web": "cd web/tower && pnpm build",
+    "typecheck:web": "cd web/tower && pnpm typecheck",
+    "test": "node --experimental-strip-types --test tests/*.test.ts"
+  }
+}
